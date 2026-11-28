@@ -312,32 +312,174 @@ def make_sheets(rgb, regions, outdir: Path, max_w=1000, max_h=1600):
     return paths
 
 
+def detect_page_ocr(rgb, rtl: bool):
+    """OCR-based detection: boxes come with the English text already read."""
+    import ocr
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    H, W = gray.shape
+    blocks = ocr.group_lines(ocr.read_lines(rgb))
+    regions = []
+    for b in blocks:
+        lh = b["line_h"]
+        pad = max(3, int(0.25 * lh))
+        box = expand_box(b["bbox"], pad, pad, W, H)
+        bub = find_bubble(gray, box)
+        reg = {
+            "bbox": box,
+            "type": "bubble" if bub else "free",
+            "en": b["en"],
+            "uz": "",
+            "orig_font_px": int(round(lh * 1.05)),
+            "score": b["ocr_score"],
+        }
+        if bub:
+            reg["bubble_bbox"] = bub[1]
+        if b["watermark"]:
+            reg["skip"] = True
+            reg["note"] = "watermark/credits"
+        elif b["ocr_score"] < 0.7 or "[??]" in b["en"]:
+            reg["review"] = True  # look at the sheet: OCR is unsure
+        # Light text on a dark background?
+        x, y, w, h = box
+        if np.median(gray[y:y + h, x:x + w]) < 100:
+            reg["color"] = "#ffffff"
+        regions.append(reg)
+    # OCR sometimes misses a whole middle line, splitting one bubble into two
+    # blocks. Re-join blocks that share a bubble and are close vertically.
+    regions.sort(key=lambda r: r["bbox"][1])
+    joined = []
+    for r in regions:
+        prev = joined[-1] if joined else None
+        if (prev and prev.get("bubble_bbox") and r.get("bubble_bbox") and not prev.get("skip")
+                and not r.get("skip") and box_iou(prev["bubble_bbox"], r["bubble_bbox"]) > 0.8):
+            lh = max(prev["orig_font_px"], r["orig_font_px"])
+            gap = r["bbox"][1] - (prev["bbox"][1] + prev["bbox"][3])
+            if gap < 2.6 * lh:
+                a, b2 = prev["bbox"], r["bbox"]
+                x0, y0 = min(a[0], b2[0]), min(a[1], b2[1])
+                x1, y1 = max(a[0] + a[2], b2[0] + b2[2]), max(a[1] + a[3], b2[1] + b2[3])
+                prev["bbox"] = [x0, y0, x1 - x0, y1 - y0]
+                missing = gap > 0.7 * lh  # normal line gaps are ~0.2-0.4 of a line
+                prev["en"] = prev["en"] + (" [??] " if missing else " ") + r["en"]
+                if missing:
+                    prev["review"] = True
+                continue
+        joined.append(r)
+    regions = joined
+    unit = max(40.0, float(np.median([r["orig_font_px"] for r in regions])) * 3) if regions else 40.0
+    regions.sort(key=lambda r: (int((r["bbox"][1] + r["bbox"][3] / 2) // unit),
+                                -(r["bbox"][0] + r["bbox"][2]) if rtl else r["bbox"][0]))
+    return [{"id": i, **r} for i, r in enumerate(regions, 1)]
+
+
+def make_overview(rgb, regions, path: Path, scale=0.33, col_h=1500):
+    """One small image of the whole page (columns for tall strips) with numbered boxes."""
+    H, W = rgb.shape[:2]
+    sm = Image.fromarray(rgb).resize((max(1, int(W * scale)), max(1, int(H * scale))), Image.LANCZOS)
+    d = ImageDraw.Draw(sm)
+    f = _font(20)
+    for r in regions:
+        x, y, w, h = [v * scale for v in r["bbox"]]
+        col = (150, 150, 150) if r.get("skip") else ((255, 140, 0) if r.get("review") else (0, 200, 0))
+        d.rectangle([x, y, x + w, y + h], outline=col, width=2)
+        d.text((x, y - 18), str(r["id"]), font=f, fill=(255, 0, 0), stroke_width=2, stroke_fill="white")
+    n = (sm.height + col_h - 1) // col_h
+    M = 40
+    can = Image.new("RGB", (n * (sm.width + M), min(col_h, sm.height)), (200, 200, 200))
+    dd = ImageDraw.Draw(can)
+    rf = _font(12)
+    for i in range(n):
+        can.paste(sm.crop((0, i * col_h, sm.width, min(sm.height, (i + 1) * col_h))), (i * (sm.width + M) + M, 0))
+        for yo in range(0, col_h, 100):
+            dd.text((i * (sm.width + M) + 2, yo), str(int((i * col_h + yo) / scale)), font=rf, fill=(150, 0, 0))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    can.save(path)
+    return path
+
+
+def extract_pdf(pdf: Path, outdir: Path) -> list[Path]:
+    """Pages of a PDF as images (embedded image at full resolution when possible)."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        try:
+            import fitz
+        except ImportError:
+            raise SystemExit("PDF input needs PyMuPDF: pip install pymupdf")
+    doc = fitz.open(str(pdf))
+    paths = []
+    for i, page in enumerate(doc, 1):
+        imgs = page.get_images(full=True)
+        if len(imgs) == 1:
+            info = doc.extract_image(imgs[0][0])
+            p = outdir / f"page_{i:02d}.{info['ext']}"
+            p.write_bytes(info["image"])
+        else:
+            p = outdir / f"page_{i:02d}.png"
+            page.get_pixmap(dpi=150).save(str(p))
+        paths.append(p)
+    return paths
+
+
+def write_texts(pages, path: Path):
+    """en.txt: every region's English, in the format apply_uz.py reads back."""
+    out = []
+    for p in pages:
+        out.append(f"## {Path(p['image']).stem}")
+        for r in p["regions"]:
+            tag = " [SKIP: " + r.get("note", "skip") + "]" if r.get("skip") else ""
+            tag += " [?]" if r.get("review") else ""
+            tag += " [" + r["type"] + "]" if r["type"] != "bubble" else ""
+            out.append(f"{r['id']}: {r.get('en') or '(not read - see sheet)'}{tag}")
+        out.append("")
+    path.write_text("\n".join(out), encoding="utf-8")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("inputs", nargs="+", help="image files and/or folders")
+    ap.add_argument("inputs", nargs="+", help="image files, folders and/or PDF files")
     ap.add_argument("-o", "--workdir", required=True)
     ap.add_argument("--rtl", action="store_true", help="manga reading order (right-to-left)")
     ap.add_argument("--no-light", action="store_true", help="skip white-on-dark text detection")
     ap.add_argument("--min-score", type=float, default=0.45)
+    ap.add_argument("--engine", choices=["auto", "ocr", "cv"], default="auto",
+                    help="ocr = RapidOCR (reads the text too), cv = classical detector")
+    ap.add_argument("--previews", action="store_true", help="also write ruler preview tiles")
     ap.add_argument("--outdir", default=None, help="where render.py writes results (default WORKDIR/out)")
     a = ap.parse_args()
 
     work = Path(a.workdir)
     outdir = Path(a.outdir) if a.outdir else work / "out"
+    use_ocr = a.engine == "ocr" or (a.engine == "auto" and __import__("ocr").available())
+    if a.engine == "ocr" and not __import__("ocr").available():
+        raise SystemExit("OCR engine missing: pip install rapidocr_onnxruntime")
+    print(f"engine: {'ocr (RapidOCR)' if use_ocr else 'cv heuristic'}")
+
+    images = []
+    for inp in a.inputs:
+        if inp.lower().endswith(".pdf"):
+            images += extract_pdf(Path(inp), work / "pages")
+        else:
+            images += list_images([inp])
     pages = []
-    for img in list_images(a.inputs):
+    for img in images:
         rgb = load_rgb(img)
-        regs = detect_page(rgb, a.rtl, not a.no_light, a.min_score)
+        regs = detect_page_ocr(rgb, a.rtl) if use_ocr else detect_page(rgb, a.rtl, not a.no_light, a.min_score)
         pdir = work / img.stem
-        prevs = make_previews(rgb, regs, pdir)
-        sheets = make_sheets(rgb, regs, pdir) if regs else []
+        ov = make_overview(rgb, regs, pdir / "overview.png")
+        need = [r for r in regs if r.get("review") or not r.get("en")] if use_ocr else regs
+        sheets = make_sheets(rgb, need, pdir) if need else []
+        prevs = make_previews(rgb, regs, pdir) if (a.previews or not use_ocr) else []
         pages.append({
             "image": str(img.resolve()),
             "output": str((outdir / f"{img.stem}_uz{img.suffix}").resolve()),
             "size": [int(rgb.shape[1]), int(rgb.shape[0])],
             "regions": regs,
         })
-        print(f"{img.name}: {rgb.shape[1]}x{rgb.shape[0]}, {len(regs)} regions")
+        nskip = sum(1 for r in regs if r.get("skip"))
+        print(f"{img.name}: {rgb.shape[1]}x{rgb.shape[0]}, {len(regs)} regions ({nskip} auto-skipped)")
+        print(f"   overview {ov}")
         for p, y0, y1 in prevs:
             print(f"   preview {p}  (y {y0}-{y1})")
         for p in sheets:
@@ -345,7 +487,9 @@ def main():
     if not pages:
         raise SystemExit("No images found.")
     save_json({"pages": pages}, work / "job.json")
+    write_texts(pages, work / "en.txt")
     print(f"job: {work / 'job.json'}")
+    print(f"texts: {work / 'en.txt'}")
 
 
 if __name__ == "__main__":

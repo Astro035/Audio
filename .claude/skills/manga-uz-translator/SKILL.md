@@ -19,47 +19,57 @@ Skript yo‘llari: `SKILL_DIR/scripts/…` (SKILL_DIR — shu fayl turgan papka)
 ## 0. Tayyorgarlik
 
 ```bash
-pip install -r SKILL_DIR/scripts/requirements.txt   # yo‘q bo‘lsa
+pip install -r SKILL_DIR/scripts/requirements.txt   # yo‘q bo‘lsa (~100 MB, internetdan model yuklamaydi)
 ```
-Ish papkasi tanla (masalan `work/`). Natija fayllarini foydalanuvchi ocha oladigan joyga yoz.
+`rapidocr_onnxruntime` (OCR) o‘rnatilgan bo‘lsa, detektor matnni **o‘zi o‘qiydi** — bu eng tez yo‘l.
+U bo‘lmasa, klassik detektor ishlaydi va matnni sheet rasmlardan o‘zing o‘qiysan (sekinroq).
 
-## 1. Aniqlash
+## 1. Aniqlash va o‘qish (bitta buyruq)
 
 ```bash
-python SKILL_DIR/scripts/detect.py SAHIFA_YOKI_PAPKA [...] -o work [--rtl]
+python SKILL_DIR/scripts/detect.py KIRISH [...] -o work [--rtl]
 ```
-- `--rtl` — yaponcha manga (o‘ngdan chapga o‘qiladi). Manhwa/webtoon uchun qo‘yma.
-- Har sahifa uchun chiqaradi:
-  - `work/<sahifa>/preview_NN.png` — raqamlangan qutilar (yashil = ishonchli, to‘q sariq =
-    shubhali, ko‘k ingichka = topilgan bubble chegarasi). Chap va tepada **asl piksel**
-    koordinatalari bo‘yicha o‘lchov chizg‘ichi bor. Uzun webtoon bir nechta tile'ga bo‘linadi.
-  - `work/<sahifa>/sheet_NN.png` — har bir hududning kattalashtirilgan kesmasi: asl matnni
-    shu yerdan o‘qi, preview'dagi kichik harflarni taxmin qilma.
-  - `work/job.json` — barcha sahifalar va hududlar skeleti.
+- KIRISH: rasm(lar), papka yoki **PDF** (sahifalar asl sifatda ajratiladi).
+- `--rtl` — yaponcha manga (o‘ngdan chapga). Manhwa/webtoon uchun qo‘yma.
+- Natija:
+  - `work/en.txt` — **hamma matn ro‘yxati**: `## sahifa` sarlavhalari va `id: INGLIZCHA MATN`.
+    Belgilar: `[SKIP: ...]` — reklama/suv belgisi, avtomatik o‘tkazib yuborilgan;
+    `[?]` — OCR ishonchsiz; `[??]` — o‘qilmagan qator; `[free]` — bubble topilmagan.
+  - `work/<sahifa>/sheet_NN.png` — faqat `[?]` hududlarning kattalashtirilgan kesmasi.
+  - `work/<sahifa>/overview.png` — butun sahifa kichik ko‘rinishda, raqamlangan qutilar bilan.
+  - `work/job.json` — to‘liq ma’lumot (koordinatalar va h.k.).
 
-## 2. Ko‘rib chiqish va tarjima (eng muhim qism)
+## 2. Tarjima
 
-Har bir sahifaning **hamma** preview va sheet rasmlarini Read bilan ko‘r. Keyin `job.json`ni tahrirla:
+1. `en.txt`ni o‘qi (Read). OCR so‘z orasidagi bo‘shliqlarni ba’zan yutadi (`MISSALVIN`) —
+   kontekstdan tushunarli, rasm ochishga hojat yo‘q.
+2. **Faqat** `sheet_*.png` larni ko‘r (`[?]`/`[??]` hududlar). Butun sahifalarni ochma —
+   vaqt va tokenning asosiy qismi rasm ko‘rishga ketadi.
+3. Gap o‘rtasidan boshlangan yoki chala tugagan matn bo‘lsa (OCR qatorni butunlay o‘tkazib
+   yuborgan), o‘sha hududni `overview.png` yoki kesma bilan tekshir.
+4. `work/uz.txt` yoz — `en.txt` bilan bir xil tuzilma:
+   ```
+   ## page_01
+   3: To'xta!
+   4: -                     <- "-" = o'tkazib yubor (SFX, logotip, matn emas)
+   7: Tushunaman. {"stroke": 3, "max_size": 40}      <- oxirida JSON = qo'shimcha sozlama
+   +15: Gumm! {"bbox": [690,1370,330,150], "type": "sfx", "erase": "inpaint"}  <- yangi hudud
+   ```
+   Hamma hududni yozish shart emas: avtomatik SKIP'lar SKIP bo‘lib qoladi.
+5. `python SKILL_DIR/scripts/apply_uz.py work/job.json work/uz.txt`
 
-1. **Noto‘g‘ri topilganlarni** (chiziqlar, soch, fon naqshi — matn emas) `"skip": true` qil.
-2. **Topilmay qolgan matnni** qo‘sh — ayniqsa SFX (katta, qiyshiq, rangli harflar), rasm ustidagi
-   oq yozuvlar, juda kichik izohlar. Yangi hudud: `{"id": N, "bbox": [x,y,w,h], "uz": "…", "type": "sfx"}`.
-   Detektor asl harflardan 2+ marta katta yozuvni o‘zi `sfx` deb belgilaydi — tekshir.
-   Koordinatani preview chizg‘ichidan ol; SFX uchun bbox'ni **mo‘l** qil (kontur/obvodkasi ham
-   to‘liq ichida qolsin) — aks holda asl harflarning chetlari qolib ketadi.
-3. Bitta bubble ikki qutiga bo‘linib qolgan bo‘lsa — birini skip qil, ikkinchisining bbox'ini
-   ikkalasini qamraydigan qilib kengaytir. Ikkita bubble bitta qutiga tushgan bo‘lsa — ikkiga ajrat.
-4. Har bir hududga `"en"` (asl matn — keyin tekshirish uchun) va `"uz"` (tarjima) yoz.
+Asl matn KATTA harfda bo‘lsa, tarjima ham avtomatik KATTA harf bilan chiziladi.
+Detektor topmagan yozuv (ko‘pincha rasm ustidagi SFX) kerak bo‘lsa — `overview.png`dan
+koordinatani olib, `+id:` bilan qo‘sh.
 
 Tarjima qoidalari — batafsil `references/uzbek-style.md`da (birinchi marta albatta o‘qi). Qisqasi:
 - Lotin yozuvi, joriy imlo: **oʻ, gʻ** (yoki o‘ g‘), tutuq belgisi **ʼ** (maʼno, taʼlim). Oddiy
   `o'` yozsang ham skript to‘g‘rilaydi.
 - So‘zma-so‘z emas, qahramon gapiradigandek jonli so‘zlashuv tili. Sen/siz — munosabatga qarab.
 - O‘zbekcha odatda inglizchadan 20–40% uzun: bubble kichik bo‘lsa, ma’noni saqlab **qisqaroq**
-  ifoda tanla. Juda mayda shrift — eng ko‘p uchraydigan sifat muammosi.
+  ifoda tanla.
 - Ismlar, joy nomlari, -san/-nim/-ssi kabi qo‘shimchalar asliday qoladi (foydalanuvchi boshqacha
-  demasa). Butun bob bo‘ylab bir xil atamalarni ishlat.
-- Asl matn KATTA HARFDA bo‘lsa (manga odatida), `"uppercase": true` qo‘y.
+  demasa). Butun bob bo‘ylab bir xil atamalarni ishlat; keyingi boblar uchun avvalgi `uz.txt`ga qara.
 
 Foydali qo‘shimcha maydonlar (to‘liq ro‘yxat `render.py` boshida):
 
@@ -77,42 +87,37 @@ Foydali qo‘shimcha maydonlar (to‘liq ro‘yxat `render.py` boshida):
 ## 3. Chizish
 
 ```bash
-python SKILL_DIR/scripts/render.py work/job.json --preview
+python SKILL_DIR/scripts/render.py work/job.json
 ```
-- Natija: `job.json`dagi har sahifaning `"output"` yo‘li (standart `work/out/<nom>_uz.<ext>`),
-  asl format va o‘lcham saqlanadi.
-- `--preview` — natijani ko‘rish uchun tile'lar (`work/out/previews/...`).
-- `--debug` — matn sig‘diriladigan hudud chegarasini binafsha chiziq bilan ko‘rsatadi.
-- `--only <sahifa_nomi>` — faqat bitta sahifani qayta chizish.
-- Konsolda har hudud uchun ishlatilgan shrift o‘lchami chiqadi; `!` yoki `~` belgisi — matn
-  sig‘madi / juda kichraydi: tarjimani qisqartir yoki `text_box` kengaytir.
+- Natija: `work/out/<nom>_uz.<ext>` (asl format va o‘lcham).
+- `--only <sahifa_nomi>` — bitta sahifani qayta chizish; `--debug` — matn hududi chegarasi.
+- Konsolda `!` — matn sig‘madi, `~` — juda kichrayib sig‘di.
 
-## 4. Sifat nazorati (o‘tkazib yuborma)
+## 4. Sifat nazorati — faqat belgilangan joylar
 
-Natija tile'larini Read bilan ko‘rib chiq. Tekshir:
-- Asl yozuvdan qoldiq yo‘qmi (nuqtalar, harf chetlari, SFX obvodkasi)?
-- Matn bubble ichida, chetlarga tegmayapti, o‘qiladigan o‘lchamdami (asl matndan keskin kichik emasmi)?
-- Imlo: oʻ/gʻ to‘g‘ri chiqqanmi, so‘z noto‘g‘ri bo‘g‘inga bo‘linmaganmi?
-- Bubble kontur chizig‘i yoki rasm buzilmaganmi?
+`render.py` shubhali hududlarni o‘zi belgilaydi (sig‘madi, asl o‘lchamdan ancha kichik,
+rasm ustida inpaint qilingan) va `work/out/qa/<sahifa>_qa_NN.png` ga **oldin | keyin**
+kesmalarini yig‘adi. **Faqat shu QA rasmlarni ko‘r.** Ko‘p bo‘lsa, birlashtirib bitta-ikkita
+rasmga sig‘dir. Tuzatish: `uz.txt`da tarjimani qisqartir yoki `{"text_box": [x,y,w,h]}`
+qo‘sh → `apply_uz.py` → `render.py --only sahifa`.
 
-Muammo bo‘lsa `job.json`ni tuzatib, `--only` bilan qayta chiz. Odatda 1–2 aylanish yetadi.
+Belgilanmagan hududlarni tekshirish shart emas. Foydalanuvchi alohida so‘rasa yoki skript
+yangi turdagi sahifaga birinchi marta ishlatilayotgan bo‘lsa — 1–2 sahifani kichik
+ko‘rinishda ko‘rib chiqish yetarli.
 
 ## 5. Topshirish
 
-Tayyor rasmlarni foydalanuvchiga ber (fayl yuborish vositasi bo‘lsa — u bilan). Qisqa hisobot:
-nechta sahifa/hudud, qaysilar qo‘lda tuzatildi, nima qoldi (masalan, "3-sahifadagi katta SFX
-asliday qoldirildi, yoniga tarjima qo‘shildi"). Bir nechta sahifa bo‘lsa, ixtiyoriy ravishda
-ZIP qilib ber. `job.json`ni saqlab qo‘y — keyingi tuzatishlar uchun kerak bo‘ladi.
+Natijani foydalanuvchiga ber: kirish PDF bo‘lsa — PDF qilib (Pillow: `save_all=True`), plus
+ZIP'dagi JPG'lar. Qisqa hisobot: nechta sahifa/hudud, nima o‘tkazib yuborildi (SFX, reklama),
+nima qo‘lda tuzatildi. `uz.txt`ni saqlab qo‘y — tuzatishlar va keyingi boblar atamalari uchun.
 
 ## Cheklovlar va maslahatlar
 
-- Detektor OCR modeli emas, klassik usul: oq/bir xil rangli bubble'dagi matnni yaxshi topadi,
-  rasm ustidagi stilize yozuvlar va SFX'ni ko‘pincha o‘tkazib yuboradi — ularni qo‘lda qo‘shasan.
-- `inpaint` murakkab fon (skrintone, detalli rasm)da biroz xira dog‘ qoldirishi mumkin. Katta SFX
-  uchun ko‘pincha eng chiroylisi: aslini qoldirish (`"erase": "none"`) va yoniga kichikroq
-  o‘zbekcha tarjima qo‘yish (`text_box` bilan bo‘sh joyga), scanlation'larda shunday qilinadi.
-- Juda uzun webtoon (10 000+ px) ham ishlaydi; preview'lar avtomatik bo‘linadi.
-- Kirill yozuvi so‘ralsa: `uz`ga kirillcha yoz; kerakli harf (ҳ, қ, ғ, ў) shriftda bo‘lmasa skript
-  o‘zi DejaVu kabi zaxira shriftga o‘tadi.
+- OCR italik qo‘l yozuvidagi ba’zi qatorlarni o‘qiy olmaydi (`[??]`) — sheet'dan o‘qiysan.
+- Katta badiiy SFX odatda asliday qoldiriladi (`-`); kerak bo‘lsa `+id` bilan
+  `"erase": "inpaint"` yoki `"erase": "none"` + yoniga `text_box`.
+- `inpaint` murakkab fonda biroz xira dog‘ qoldirishi mumkin.
+- Kirill yozuvi so‘ralsa: `uz`ga kirillcha yoz; kerakli harf shriftda bo‘lmasa skript zaxira
+  shriftga o‘tadi.
 - Mualliflik huquqi: foydalanuvchi o‘z ehtiyoji uchun tarjima qilayotgan sahifalar bilan ishlaymiz;
   rasmlarni tashqi servisga yuklama.

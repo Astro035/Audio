@@ -2,3 +2,5 @@ opencv-python-headless>=4.8
 numpy>=1.24
 pillow>=10.0
 fonttools>=4.40
+rapidocr_onnxruntime>=1.3
+pymupdf>=1.23

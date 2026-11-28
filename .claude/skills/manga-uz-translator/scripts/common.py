@@ -162,6 +162,11 @@ def find_bubble(gray: np.ndarray, box, tol: int = 32):
     if area > 25 * w * h or area < 1.05 * w * h:
         return None
 
+    # An "open" bubble that merges into the white page around it is not a
+    # usable shape: treat the text as free text instead.
+    xs_c = np.nonzero(comp.any(axis=0))[0]
+    if xs_c.size and (xs_c[-1] - xs_c[0] + 1) >= 0.95 * W and w < 0.6 * W:
+        return None
     # Fill holes (the letters) with the outer contour.
     cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     filled = np.zeros_like(comp)

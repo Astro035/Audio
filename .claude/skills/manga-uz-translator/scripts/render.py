@@ -20,7 +20,7 @@ Region fields (only bbox + uz are required):
   color       text colour, e.g. "#000000"
   stroke      outline width in px (default 0; sfx/free on art: auto)
   stroke_color outline colour (default: white for dark text, black for light)
-  uppercase   true/false (default true for sfx)
+  uppercase   true/false (default: true for sfx or when "en" is in CAPS)
   align       center | left | right
   angle       rotate text by degrees (counter-clockwise), for slanted SFX
   bg          colour used by fill/box erase (default: sampled)
@@ -112,6 +112,32 @@ def erase_region(img, gray, reg, bubble):
             col = hex2rgb(reg["bg"]) if reg.get("bg") else np.median(ring_pix, axis=0).astype(np.uint8)
             img[y:y + h, x:x + w] = col
             return
+        # Mostly flat light background (open bubble, dashed bubble, page
+        # gutter): blank the whole text zone, but keep dark strokes that run
+        # out of it (bubble outlines, dashes, panel borders).
+        flat_ring = float((np.abs(gray[ring].astype(np.int16) - bgv) < 25).mean()) if ring.any() else 0
+        if mode in ("auto", "fill") and bgv > 170 and flat_ring > 0.7:
+            fs = reg.get("orig_font_px") or 30
+            pad = max(6, int(0.3 * fs))
+            zx, zy, zw, zh = expand_box(box, pad, pad, W, H)
+            ox, oy, ow, oh = expand_box([zx, zy, zw, zh], pad * 3, pad * 3, W, H)
+            g = gray[oy:oy + oh, ox:ox + ow].astype(np.int16)
+            dark = (np.abs(g - bgv) > 40).astype(np.uint8)
+            n, lab, st, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+            keep = np.zeros(n, bool)
+            lx0, ly0, lx1, ly1 = zx - ox, zy - oy, zx - ox + zw, zy - oy + zh
+            for i in range(1, n):
+                x0, y0, w0, h0 = st[i, :4]
+                if x0 < lx0 or y0 < ly0 or x0 + w0 > lx1 or y0 + h0 > ly1:
+                    keep[i] = True
+            kmask = cv2.dilate(keep[lab].astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+            zone = np.zeros((oh, ow), bool)
+            zone[ly0:ly1, lx0:lx1] = True
+            light = ring_pix[np.abs(gray[ring].astype(np.int16) - bgv) < 25]
+            col = hex2rgb(reg["bg"]) if reg.get("bg") else np.median(light, axis=0).astype(np.uint8)
+            sub = img[oy:oy + oh, ox:ox + ow]
+            sub[zone & ~kmask] = col
+            return
         if mode == "fill" or (mode == "auto" and ring_std < 12):
             col = hex2rgb(reg["bg"]) if reg.get("bg") else np.median(ring_pix, axis=0).astype(np.uint8)
             img[mask] = col
@@ -125,6 +151,7 @@ def erase_region(img, gray, reg, bubble):
         mask = keep[lab]
         mask = cv2.dilate(mask.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))).astype(bool)
     # Text sits on artwork: inpaint.
+    reg["_inpainted"] = True
     if mask.any():
         radius = max(3, int(min(w, h) * 0.04))
         ys, xs = np.nonzero(mask)
@@ -171,7 +198,12 @@ def band_span(area, y0, y1, cx):
         L, R = max(L, l), min(R, r)
         if R <= L:
             return None
-    return L, R
+    # Keep every line centred on the same vertical axis: lines that wander
+    # left/right with an irregular bubble shape look sloppy.
+    half = min(cx - L, R - cx)
+    if half <= 0:
+        return None
+    return cx - half, cx + half
 
 
 def split_word(word, font, width):
@@ -266,9 +298,16 @@ def balance(paragraphs, font, spans, extra):
     return lines[::-1]
 
 
-def fit_text(text, font_path, area, max_size, min_size, spacing, stroke, fixed=None):
-    """Find the largest size whose wrapped text fits inside the boolean `area`."""
-    cx, cy, _ = area_center(area)
+def fit_text(text, font_path, area, max_size, min_size, spacing, stroke, fixed=None, center=None):
+    """Find the largest size whose wrapped text fits inside the boolean `area`.
+
+    `center` (x, y): axis to centre the lines on; defaults to the middle of the
+    largest circle that fits in `area`.
+    """
+    if center is not None and area[int(center[1]), int(center[0])]:
+        cx, cy = center
+    else:
+        cx, cy, _ = area_center(area)
     paragraphs = text.split("\n")
     sizes = [fixed] if fixed else list(range(int(max_size), int(min_size) - 1, -1))
     for hyphen in (False, True):
@@ -327,7 +366,9 @@ def render_region(img, gray, reg, debug=False, others=()):
         text = display_apostrophes(text)
     rtype = reg.get("type", "auto")
     sfx = rtype == "sfx"
-    upper = reg.get("uppercase", sfx)
+    en = "".join(c for c in (reg.get("en") or "") if c.isalpha())
+    caps = len(en) >= 3 and sum(c.isupper() for c in en) / len(en) > 0.8  # source lettered in CAPS
+    upper = reg.get("uppercase", sfx or caps)
     if upper:
         text = text.upper()
     font_name = reg.get("font", "sfx" if sfx else "dialogue")
@@ -339,7 +380,7 @@ def render_region(img, gray, reg, debug=False, others=()):
 
     # Work inside a window around the region: pages can be 800 x 15000 px.
     win = _union(box, bubble[1] if bubble is not None else None, tb)
-    win = expand_box(win, 40, 40, W, H)
+    win = expand_box(win, int(box[2] * 0.45) + 40, int(box[3] * 0.5) + 40, W, H)
     wx, wy, ww, wh = win
     sl = (slice(wy, wy + wh), slice(wx, wx + ww))
 
@@ -365,6 +406,47 @@ def render_region(img, gray, reg, debug=False, others=()):
         grow_x = int(box[2] * 0.12) + 4
         grow_y = int(box[3] * 0.12) + 4
         area = local_rect(expand_box(box, grow_x, grow_y, W, H))
+        # Open bubble / text on a flat background: also allow the flat area
+        # around the text (same tone, connected), up to ~40% bigger each way.
+        if rtype != "sfx":
+            g = gray[sl].astype(np.int16)
+            bx, by = box[0] - wx, box[1] - wy
+            bgv = float(np.median(gray[box[1]:box[1] + box[3], box[0]:box[0] + box[2]]))
+            flat = (np.abs(g - bgv) < 22).astype(np.uint8)
+            flat[by:by + box[3], bx:bx + box[2]] = 1
+            lim = local_rect(expand_box(box, int(box[2] * 0.4) + 10, int(box[3] * 0.45) + 10, W, H))
+            flat &= lim.astype(np.uint8)
+            n, lab = cv2.connectedComponents(flat, connectivity=4)
+            c = lab[by + box[3] // 2, bx + box[2] // 2]
+            if c:
+                comp = (lab == c).astype(np.uint8)
+                d = cv2.distanceTransform(comp, cv2.DIST_L2, 5)
+                margin = max(6.0, 0.6 * (reg.get("orig_font_px") or 30))
+                ok = d > margin
+                ok[by:by + box[3], bx:bx + box[2]] = True
+                # Grow a rectangle symmetrically around the original text
+                # (keeps lines centred where the old text was) while the new
+                # strips stay on the flat background.
+                x0, y0, x1, y1 = bx, by, bx + box[2], by + box[3]
+                mx, my = int(box[2] * 0.4), int(box[3] * 0.45)
+                step = 3
+                gx = gy = True
+                while gx or gy:
+                    if gx:
+                        if (x1 - x0) - box[2] >= 2 * mx or x0 - step < 0 or x1 + step > ww or \
+                                not ok[y0:y1, x0 - step:x0].all() or not ok[y0:y1, x1:x1 + step].all():
+                            gx = False
+                        else:
+                            x0 -= step; x1 += step
+                    if gy:
+                        if (y1 - y0) - box[3] >= 2 * my or y0 - step < 0 or y1 + step > wh or \
+                                not ok[y0 - step:y0, x0:x1].all() or not ok[y1:y1 + step, x0:x1].all():
+                            gy = False
+                        else:
+                            y0 -= step; y1 += step
+                rect = np.zeros((wh, ww), bool)
+                rect[y0:y1, x0:x1] = True
+                area = rect
     if others and not tb:
         # Several text blocks share one (merged) bubble: each gets the part of
         # the bubble that is closer to its own original text than to the others.
@@ -398,7 +480,15 @@ def render_region(img, gray, reg, debug=False, others=()):
     min_size = int(reg.get("min_size") or max(8, min(max_size, (orig * 0.5) if orig else 10)))
     spacing = float(reg.get("line_spacing", 1.05 if sfx else 1.12))
 
-    res = fit_text(text, font_path, area, max_size, min_size, spacing, stroke, reg.get("size"))
+    # Letterers centre the text in its balloon, so the old text's centre is
+    # the best axis (more reliable than the shape of open/odd balloons).
+    tcx, tcy = box[0] - wx + box[2] / 2, box[1] - wy + box[3] / 2
+    if reg.get("text_box"):
+        tcx, tcy = tb[0] - wx + tb[2] / 2, tb[1] - wy + tb[3] / 2
+    res = fit_text(text, font_path, area, max_size, min_size, spacing, stroke, reg.get("size"),
+                   center=(tcx, tcy))
+    if res is None and not reg.get("size"):  # the old centre may be cramped: try the shape's own centre
+        res = fit_text(text, font_path, area, max_size, min_size, spacing, stroke)
     if res is None:
         # Last resort: relax to the full bubble / expanded box and smaller sizes.
         loose = area | (bubble[0][sl] if (bubble is not None and not others) else area)
@@ -406,10 +496,21 @@ def render_region(img, gray, reg, debug=False, others=()):
         res = fit_text(text, font_path, loose, max(min_size, 8), 7, 1.0, stroke)
         if res is None:
             print(f"   ! region {reg.get('id')}: text does not fit, shorten it or set text_box")
+            reg["_qa"] = ["DOES NOT FIT"]
             return False
         print(f"   ~ region {reg.get('id')}: fitted only at a small size; consider a shorter translation")
+        reg["_fallback"] = True
 
     font, lines, spans, top, lh, sw, s = res
+    qa = []
+    if reg.get("_fallback"):
+        qa.append("squeezed")
+    if orig and s < 0.7 * orig:
+        qa.append(f"small {s}px vs {orig}px")
+    if reg.get("erase") == "inpaint" or (bubble is None and rtype in ("free", "sfx", "auto")
+                                         and reg.get("erase", "auto") == "auto" and reg.get("_inpainted")):
+        qa.append("inpainted on art")
+    reg["_qa"] = qa
     align = reg.get("align", "center")
     asc, desc = font.getmetrics()
 
@@ -442,12 +543,51 @@ def render_region(img, gray, reg, debug=False, others=()):
         x, y, w, h = box
         dd.rectangle([x - wx, y - wy, x - wx + w, y - wy + h], outline=(0, 200, 255, 255), width=1)
     img[sl] = np.array(base_img.convert("RGB"))
-    reg["_used_size"] = s
     return True
+
+
+def qa_sheet(orig, img, regs, path, max_h=1600):
+    """Before | after crops of the flagged regions, so only they need a look."""
+    from PIL import ImageFont as _IF
+    from common import FONTS
+    H, W = img.shape[:2]
+    f = _IF.truetype(str(FONTS["dialogue"]), 22)
+    tiles = []
+    for r in regs:
+        b = r["_bubble"][1] if r.get("_bubble") is not None else r["bbox"]
+        bx = clamp_box(r["bbox"], W, H)
+        x, y, w, h = expand_box(_union(clamp_box(b, W, H), bx), int(bx[2] * 0.4) + 20, int(bx[3] * 0.4) + 20, W, H)
+        sc = min(1.0, 380 / max(1, w), 360 / max(1, h))
+        a = Image.fromarray(orig[y:y + h, x:x + w]).resize((max(1, int(w * sc)), max(1, int(h * sc))))
+        c = Image.fromarray(img[y:y + h, x:x + w]).resize(a.size)
+        t = Image.new("RGB", (a.width * 2 + 30, a.height + 30), (230, 230, 230))
+        t.paste(a, (0, 30)); t.paste(c, (a.width + 30, 30))
+        ImageDraw.Draw(t).text((4, 2), f"#{r['id']}: " + ", ".join(r["_qa"]), font=f, fill=(200, 0, 0))
+        tiles.append(t)
+    paths, cur, k = [], [], 1
+
+    def flush(cur, k):
+        wid = max(t.width for t in cur); hgt = sum(t.height + 10 for t in cur)
+        can = Image.new("RGB", (wid, hgt), "white"); yy = 0
+        for t in cur:
+            can.paste(t, (0, yy)); yy += t.height + 10
+        p = Path(str(path).replace(".png", f"_{k:02d}.png"))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        can.save(p)
+        return p
+    hh = 0
+    for t in tiles:
+        if cur and hh + t.height > max_h:
+            paths.append(flush(cur, k)); k += 1; cur, hh = [], 0
+        cur.append(t); hh += t.height + 10
+    if cur:
+        paths.append(flush(cur, k))
+    return paths
 
 
 def render_page(page, debug=False):
     img = load_rgb(page["image"])
+    orig = img.copy()
     gray0 = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
     H, W = gray0.shape
     ok = 0
@@ -472,11 +612,16 @@ def render_page(page, debug=False):
                     others.append(o["bbox"])
         if render_region(img, gray0, reg, debug, others):
             ok += 1
-    for reg in page.get("regions", []):
-        reg.pop("_bubble", None)
     save_rgb(img, page["output"])
-    sizes = ", ".join(f"#{r.get('id')}:{r.get('_used_size')}px" for r in regions if r.get("_used_size"))
-    print(f"{Path(page['image']).name} -> {page['output']}  ({ok}/{len(regions)} regions)  {sizes}")
+    flagged = [r for r in regions if r.get("_qa")]
+    print(f"{Path(page['image']).name} -> {page['output']}  ({ok}/{len(regions)} regions, {len(flagged)} flagged)")
+    if flagged:
+        out = Path(page["output"])
+        for p in qa_sheet(orig, img, flagged, out.parent / "qa" / f"{out.stem}_qa.png"):
+            print(f"   qa sheet {p}")
+    for reg in page.get("regions", []):
+        for k in ("_bubble", "_qa", "_fallback", "_inpainted", "_used_size"):
+            reg.pop(k, None)
     return page["output"]
 
 
