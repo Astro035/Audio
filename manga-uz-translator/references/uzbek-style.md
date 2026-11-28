@@ -77,8 +77,8 @@ yoniga kichik o‘zbekcha variant qo‘yish ham qabul qilingan uslub.
 
 ## 6. Shrift tanlash
 
-- `dialogue` (Pangolin) — oddiy gaplar, eng o‘qiladigan.
-- `bold` (Comic Neue Bold) — hikoya qutilari, ichki o‘ylar, rasmiy matn.
+- `dialogue` (Comic Neue Bold) — standart: klassik komiks yozuvi, KATTA harfda ayniqsa yaxshi.
+- `hand` (Pangolin) — yumshoq qo‘lyozma; kichik harfli manhwa/webtoon dialoglari uchun.
 - `sfx` (Bangers) — baqiriq, SFX, sarlavha; avtomatik KATTA harf.
 - Baqiriq bubble'lari (tishli/yulduzsimon) uchun `font: "sfx"` va `uppercase: true`.
 - Pichirlash / kichik bubble — `max_size` ni kamaytir.

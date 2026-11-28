@@ -18,8 +18,8 @@ FONT_DIR = SKILL_DIR / "assets" / "fonts"
 
 # Named fonts the job file can refer to. Any other value is treated as a path.
 FONTS = {
-    "dialogue": FONT_DIR / "Pangolin-Regular.ttf",   # default for speech bubbles
-    "bold": FONT_DIR / "ComicNeue-Bold.ttf",         # narration / thoughts / alt dialogue
+    "dialogue": FONT_DIR / "ComicNeue-Bold.ttf",     # default: classic comic lettering, good in CAPS
+    "hand": FONT_DIR / "Pangolin-Regular.ttf",       # softer handwritten look (manhwa, lowercase)
     "sfx": FONT_DIR / "Bangers-Regular.ttf",          # shouting, SFX, titles
 }
 # Used per region when the chosen font lacks a glyph (e.g. Cyrillic Uzbek ҳ).
@@ -137,7 +137,10 @@ def find_bubble(gray: np.ndarray, box, tol: int = 32):
     # Treat the text itself as part of the bubble.
     bx, by = x - wx, y - wy
     similar[by:by + h, bx:bx + w] = 1
-    similar = cv2.morphologyEx(similar, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    # Opening cuts thin art lines of the same tone that would otherwise connect
+    # the bubble to the rest of the page.
+    k = 5 if bg < 200 else 3
+    similar = cv2.morphologyEx(similar, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
     similar[by:by + h, bx:bx + w] = 1
 
     n, labels = cv2.connectedComponents(similar, connectivity=4)
@@ -213,6 +216,8 @@ def display_apostrophes(text: str) -> str:
 
 def resolve_font(name_or_path: str | None, text: str):
     """Return (font_path, text) — text may get apostrophe substitutes if needed."""
+    if name_or_path == "bold":  # old alias
+        name_or_path = "dialogue"
     path = FONTS.get(name_or_path or "dialogue", name_or_path)
     path = Path(path)
     if not path.exists():

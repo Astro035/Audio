@@ -14,7 +14,7 @@ Region fields (only bbox + uz are required):
   type        bubble | free | sfx | caption        (default: auto)
   erase       auto | fill | inpaint | box | none   (default: auto)
   text_box    [x,y,w,h]  where to write; default = bubble interior or bbox
-  font        dialogue | bold | sfx | path/to/font.ttf
+  font        dialogue | hand | sfx | path/to/font.ttf
   size        fixed font size in px (default: auto-fit)
   max_size    upper bound for auto-fit (default from orig_font_px)
   color       text colour, e.g. "#000000"
@@ -96,7 +96,8 @@ def erase_region(img, gray, reg, bubble):
         ring[rb[1]:rb[1] + rb[3], rb[0]:rb[0] + rb[2]] = True
         ring[y:y + h, x:x + w] = False
         ring_pix = img[ring]
-        mask = text_mask(gray, box, bgv, grow=3)
+        raw = text_mask(gray, box, bgv, grow=0)
+        mask = cv2.dilate(raw.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
         ring_std = float(np.std(gray[ring])) if ring.any() else 0
         if mode == "box":
             col = hex2rgb(reg["bg"]) if reg.get("bg") else np.median(ring_pix, axis=0).astype(np.uint8)
@@ -106,6 +107,14 @@ def erase_region(img, gray, reg, bubble):
             col = hex2rgb(reg["bg"]) if reg.get("bg") else np.median(ring_pix, axis=0).astype(np.uint8)
             img[mask] = col
             return
+        mask = raw
+        # Drop screentone dots / specks so only real lettering gets erased.
+        n, lab, st, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        min_area = max(14, int(0.0004 * w * h))
+        keep = np.zeros(n, bool)
+        keep[1:] = st[1:, cv2.CC_STAT_AREA] >= min_area
+        mask = keep[lab]
+        mask = cv2.dilate(mask.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))).astype(bool)
     # Text sits on artwork: inpaint.
     if mask.any():
         radius = max(3, int(min(w, h) * 0.04))
@@ -338,7 +347,9 @@ def render_region(img, gray, reg, debug=False):
     ys, xs = np.nonzero(area)
     ah = ys.max() - ys.min() + 1
     orig = reg.get("orig_font_px")
-    max_size = reg.get("max_size") or (int(orig * 1.15) if orig else int(ah * 0.45))
+    if orig and (orig < 9 or sfx):
+        orig = None  # SFX lettering varies wildly; tiny estimates are detector noise
+    max_size = reg.get("max_size") or (int(orig * 1.15) if orig else int(ah * (0.9 if sfx else 0.5)))
     max_size = int(max(10, min(max_size, ah * 0.9)))
     min_size = int(reg.get("min_size") or max(8, min(max_size, (orig * 0.5) if orig else 10)))
     spacing = float(reg.get("line_spacing", 1.05 if sfx else 1.12))

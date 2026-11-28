@@ -44,6 +44,7 @@ Har bir sahifaning **hamma** preview va sheet rasmlarini Read bilan ko‘r. Keyi
 1. **Noto‘g‘ri topilganlarni** (chiziqlar, soch, fon naqshi — matn emas) `"skip": true` qil.
 2. **Topilmay qolgan matnni** qo‘sh — ayniqsa SFX (katta, qiyshiq, rangli harflar), rasm ustidagi
    oq yozuvlar, juda kichik izohlar. Yangi hudud: `{"id": N, "bbox": [x,y,w,h], "uz": "…", "type": "sfx"}`.
+   Detektor asl harflardan 2+ marta katta yozuvni o‘zi `sfx` deb belgilaydi — tekshir.
    Koordinatani preview chizg‘ichidan ol; SFX uchun bbox'ni **mo‘l** qil (kontur/obvodkasi ham
    to‘liq ichida qolsin) — aks holda asl harflarning chetlari qolib ketadi.
 3. Bitta bubble ikki qutiga bo‘linib qolgan bo‘lsa — birini skip qil, ikkinchisining bbox'ini
@@ -67,9 +68,9 @@ Foydali qo‘shimcha maydonlar (to‘liq ro‘yxat `render.py` boshida):
 | `type`: `bubble` / `free` / `sfx` / `caption` | avtomatik topilgan turni to‘g‘rilash |
 | `erase`: `fill` / `inpaint` / `box` / `none` | `fill` — bir xil rangli fon; `inpaint` — rasm ustidagi yozuv; `box` — butun qutini bo‘yash; `none` — asl SFX'ni qoldirib, yoniga tarjima qo‘shish |
 | `text_box` | matn yoziladigan joyni qo‘lda berish (bubble topilmaganda, SFX uchun) |
-| `font`: `dialogue` (Pangolin) / `bold` (Comic Neue Bold) / `sfx` (Bangers) / fayl yo‘li | uslub: baqiriq va SFX uchun `sfx`, hikoya qutilari uchun `bold` |
+| `font`: `dialogue` (Comic Neue Bold, standart) / `hand` (Pangolin, yumshoq qo‘lyozma — kichik harfli manhwa uchun) / `sfx` (Bangers) / fayl yo‘li | baqiriq va SFX uchun `sfx` |
 | `color`, `stroke`, `stroke_color` | oq matn qora fonda, rangli SFX, obvodka |
-| `size` / `max_size` | shrift o‘lchamini qat’iy belgilash yoki chegaralash |
+| `size` / `max_size` | shrift o‘lchamini qat’iy belgilash yoki chegaralash. Standart: dialog uchun asl yozuv o‘lchamiga yaqin, SFX uchun qutiga sig‘adigan eng katta o‘lcham |
 | `angle` | qiyshiq SFX (gradus, soat mili teskarisiga) |
 | `"\n"` matn ichida | qatorni majburan bo‘lish |
 

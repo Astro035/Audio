@@ -92,7 +92,8 @@ def score_group(gray, members, light):
     x0, y0 = min(xs), min(ys)
     x1 = max(m[0] + m[2] for m in members); y1 = max(m[1] + m[3] for m in members)
     box = [x0, y0, x1 - x0, y1 - y0]
-    hs = np.array([m[3] for m in members], float)
+    letters = [m for m in members if m[3] >= 6] or members  # ignore attached dots
+    hs = np.array([m[3] for m in letters], float)
     big = hs[hs >= 0.5 * np.median(hs)]
     # 85th percentile ~ capital / ascender height, robust to lowercase-heavy text.
     mh = float(np.percentile(big, 85))
@@ -102,7 +103,17 @@ def score_group(gray, members, light):
     bgv = np.percentile(crop, 8 if light else 92)
     uni = float((np.abs(crop - bgv) < 28).mean())
     ink = float(sum(m[4] for m in members)) / max(1, box[2] * box[3])
-    n = len(members)
+    n = len(letters)
+    # Letters sit on shared lines with similar-height neighbours; random art
+    # strokes don't. This is the strongest text/non-text signal we have.
+    cy = np.array([m[1] + m[3] / 2 for m in letters], float)
+    hh = np.array([m[3] for m in letters], float)
+    align = float(np.mean([
+        sum(1 for j in range(n) if j != i and abs(cy[j] - cy[i]) < 0.3 * hh[i]
+            and 0.6 < hh[j] / hh[i] < 1.6) >= 2
+        for i in range(n)]))
+    if align < 0.6:
+        return box, mh, 0.0, n
     score = 0.0
     score += min(n, 12) / 12 * 0.35
     score += max(0.0, 1 - cv_h) * 0.2
@@ -143,7 +154,7 @@ def detect_page(rgb: np.ndarray, rtl: bool, light_too: bool, min_score: float):
 
     regions = []
     for c in kept:
-        pad = max(2, int(0.15 * c["char_h"]))
+        pad = max(3, int(0.3 * c["char_h"]))
         box = expand_box(c["bbox"], pad, pad, W, H)
         b = find_bubble(gray, box)
         reg = {
@@ -151,7 +162,7 @@ def detect_page(rgb: np.ndarray, rtl: bool, light_too: bool, min_score: float):
             "type": "bubble" if b else "free",
             "en": "",
             "uz": "",
-            "orig_font_px": int(round(c["char_h"] / 0.70)),
+            "orig_font_px": int(round(c["char_h"] / 0.70)),  # estimated original lettering size
             "score": round(c["score"], 2),
         }
         if c["light"]:
@@ -179,6 +190,12 @@ def detect_page(rgb: np.ndarray, rtl: bool, light_too: bool, min_score: float):
             merged.append(r)
 
     # Reading order: rows top-to-bottom, then left-to-right (right-to-left for manga).
+    if merged:  # lettering much bigger than the page's dialogue is probably SFX
+        med = float(np.median([r["orig_font_px"] for r in merged]))
+        for r in merged:
+            if r["orig_font_px"] > 2.2 * med:
+                r["type"] = "sfx"
+                r.pop("bubble_bbox", None)
     unit = max(40.0, float(np.median([r["orig_font_px"] for r in merged])) * 3) if merged else 40.0
 
     def key(r):
