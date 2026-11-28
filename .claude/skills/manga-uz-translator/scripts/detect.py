@@ -72,10 +72,15 @@ def group_components(comps, shape):
 
 def attach_punctuation(members, tiny):
     """Add dots/commas (too small to start a group) that sit on a text line."""
-    if not tiny:
+    if len(tiny) == 0:
         return members
+    T = tiny if isinstance(tiny, np.ndarray) else np.array([t[:5] for t in tiny])
+    x0 = min(m[0] for m in members); y0 = min(m[1] for m in members)
+    x1 = max(m[0] + m[2] for m in members); y1 = max(m[1] + m[3] for m in members)
+    mh = max(m[3] for m in members)
+    sel = (T[:, 0] < x1 + mh) & (T[:, 0] + T[:, 2] > x0 - mh) & (T[:, 1] < y1 + mh) & (T[:, 1] + T[:, 3] > y0 - mh)
     out = list(members)
-    for t in tiny:
+    for t in T[sel]:
         tx, ty, tw, th = t[:4]
         for m in members:
             x, y, w, h = m[:4]
@@ -178,8 +183,15 @@ def detect_page(rgb: np.ndarray, rtl: bool, light_too: bool, min_score: float):
         if r.get("bubble_bbox"):
             for m in merged:
                 if m.get("bubble_bbox") and box_iou(m["bubble_bbox"], r["bubble_bbox"]) > 0.8:
-                    host = m
-                    break
+                    # Only glue blocks that are close: joined double-bubbles
+                    # (common in manhwa) keep their text blocks separate.
+                    a, b2 = m["bbox"], r["bbox"]
+                    f = max(m["orig_font_px"], r["orig_font_px"])
+                    gy = max(0, b2[1] - (a[1] + a[3]), a[1] - (b2[1] + b2[3]))
+                    gx = max(0, b2[0] - (a[0] + a[2]), a[0] - (b2[0] + b2[2]))
+                    if gy < 1.3 * f and gx < 1.3 * f:
+                        host = m
+                        break
         if host:
             a, b2 = host["bbox"], r["bbox"]
             x0, y0 = min(a[0], b2[0]), min(a[1], b2[1])

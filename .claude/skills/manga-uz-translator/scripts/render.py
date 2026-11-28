@@ -35,7 +35,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from common import (clamp_box, display_apostrophes, expand_box, find_bubble, load_json, load_rgb,
+from common import (box_iou, clamp_box, display_apostrophes, expand_box, find_bubble, load_json, load_rgb,
                     normalize_uzbek, resolve_font, save_rgb)
 
 
@@ -76,17 +76,25 @@ def erase_region(img, gray, reg, bubble):
 
     if bubble is not None:
         bmask, _, bgv = bubble
-        interior = cv2.erode(bmask.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2).astype(bool)
+        interior = cv2.erode(bmask.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=3).astype(bool)
         pix = img[interior]
         bb = bubble[1]
-        tm = text_mask(gray, bb, bgv, interior)
+        # Low threshold + wider grow: JPEG ringing around letters is faint but visible.
+        tm = text_mask(gray, bb, bgv, interior, thr=22, grow=3)
         rest = pix[~tm[interior]] if tm[interior].any() else pix
         bg = np.median(rest.reshape(-1, 3), axis=0) if rest.size else np.array([255, 255, 255])
         uniform = float(np.std(gray[interior & ~tm])) < 14 if (interior & ~tm).any() else True
         if mode in ("auto", "fill") and uniform:
             col = hex2rgb(reg["bg"]) if reg.get("bg") else bg.astype(np.uint8)
-            # Only paint where text was, plus a soft ring, so the outline stays intact.
-            img[tm] = col
+            # Uniform bubble: repaint everything around the old text (within the
+            # eroded interior, so the outline stays). This also removes faint
+            # JPEG ghosts of the letters that no threshold catches, without
+            # touching dashed/open bubble edges far from the text.
+            pad = max(8, int(0.35 * (reg.get("orig_font_px") or 30)))
+            ex, ey, ew, eh = expand_box(box, pad, pad, W, H)
+            zone = np.zeros((H, W), bool)
+            zone[ey:ey + eh, ex:ex + ew] = True
+            img[zone & interior] = col
             return
         mask = tm
     else:
@@ -97,7 +105,8 @@ def erase_region(img, gray, reg, bubble):
         ring[y:y + h, x:x + w] = False
         ring_pix = img[ring]
         raw = text_mask(gray, box, bgv, grow=0)
-        mask = cv2.dilate(raw.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+        soft = text_mask(gray, box, bgv, thr=18, grow=0)  # incl. faint JPEG halo
+        mask = cv2.dilate(soft.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
         ring_std = float(np.std(gray[ring])) if ring.any() else 0
         if mode == "box":
             col = hex2rgb(reg["bg"]) if reg.get("bg") else np.median(ring_pix, axis=0).astype(np.uint8)
@@ -118,8 +127,13 @@ def erase_region(img, gray, reg, bubble):
     # Text sits on artwork: inpaint.
     if mask.any():
         radius = max(3, int(min(w, h) * 0.04))
-        out = cv2.inpaint(img, mask.astype(np.uint8) * 255, radius, cv2.INPAINT_TELEA)
-        img[:] = out
+        ys, xs = np.nonzero(mask)
+        m = radius * 3 + 4
+        x0, y0 = max(0, xs.min() - m), max(0, ys.min() - m)
+        x1, y1 = min(W, xs.max() + m + 1), min(H, ys.max() + m + 1)
+        sub = np.ascontiguousarray(img[y0:y1, x0:x1])
+        msk = mask[y0:y1, x0:x1].astype(np.uint8) * 255
+        img[y0:y1, x0:x1] = cv2.inpaint(sub, msk, radius, cv2.INPAINT_TELEA)
 
 
 # ------------------------------------------------------------ layout
@@ -284,7 +298,27 @@ def fit_text(text, font_path, area, max_size, min_size, spacing, stroke, fixed=N
     return None
 
 
-def render_region(img, gray, reg, debug=False):
+def _union(*boxes):
+    bs = [b for b in boxes if b]
+    x0 = min(b[0] for b in bs); y0 = min(b[1] for b in bs)
+    x1 = max(b[0] + b[2] for b in bs); y1 = max(b[1] + b[3] for b in bs)
+    return [x0, y0, x1 - x0, y1 - y0]
+
+
+def region_bubble(gray, reg):
+    """Bubble (mask, bbox, bg) for a region, cached on the region dict."""
+    if "_bubble" not in reg:
+        rtype = reg.get("type", "auto")
+        H, W = gray.shape
+        b = None
+        if rtype in ("auto", "bubble", "caption"):
+            b = find_bubble(gray, clamp_box(reg["bbox"], W, H))
+        reg["_bubble"] = b
+    return reg["_bubble"]
+
+
+def render_region(img, gray, reg, debug=False, others=()):
+    """Typeset one region. `others` = bboxes of other regions sharing its bubble."""
     H, W = gray.shape
     text = reg.get("uz", "")
     if reg.get("normalize", True):
@@ -300,37 +334,47 @@ def render_region(img, gray, reg, debug=False):
     font_path, text = resolve_font(font_name, text)
 
     box = clamp_box(reg["bbox"], W, H)
-    bubble = None
-    if rtype in ("auto", "bubble") and not reg.get("text_box"):
-        bubble = find_bubble(gray, box)
+    bubble = region_bubble(gray, reg)
+    tb = clamp_box(reg["text_box"], W, H) if reg.get("text_box") else None
 
-    # Writable area.
-    if reg.get("text_box"):
-        tb = clamp_box(reg["text_box"], W, H)
-        area = np.zeros((H, W), bool)
-        area[tb[1]:tb[1] + tb[3], tb[0]:tb[0] + tb[2]] = True
-        if rtype in ("auto", "bubble"):
-            b2 = find_bubble(gray, box)
-            if b2 is not None:
-                area &= b2[0]
+    # Work inside a window around the region: pages can be 800 x 15000 px.
+    win = _union(box, bubble[1] if bubble is not None else None, tb)
+    win = expand_box(win, 40, 40, W, H)
+    wx, wy, ww, wh = win
+    sl = (slice(wy, wy + wh), slice(wx, wx + ww))
+
+    def local_rect(b):
+        m = np.zeros((wh, ww), bool)
+        m[b[1] - wy:b[1] - wy + b[3], b[0] - wx:b[0] - wx + b[2]] = True
+        return m
+
+    # Writable area (local coordinates).
+    if tb:
+        area = local_rect(tb)
+        if bubble is not None:
+            area &= bubble[0][sl]
     elif bubble is not None:
-        bm = bubble[0]
+        bm = bubble[0][sl]
         d = cv2.distanceTransform(bm.astype(np.uint8), cv2.DIST_L2, 5)
         bb = bubble[1]
         margin = max(3.0, 0.07 * min(bb[2], bb[3]))
+        if others:
+            margin = max(3.0, 0.05 * min(bb[2], bb[3]))
         area = d > margin
     else:
         grow_x = int(box[2] * 0.12) + 4
         grow_y = int(box[3] * 0.12) + 4
-        tb = expand_box(box, grow_x, grow_y, W, H)
-        area = np.zeros((H, W), bool)
-        area[tb[1]:tb[1] + tb[3], tb[0]:tb[0] + tb[2]] = True
+        area = local_rect(expand_box(box, grow_x, grow_y, W, H))
+    if others and not tb:
+        # Several text blocks share one (merged) bubble: each gets the part of
+        # the bubble that is closer to its own original text than to the others.
+        own = (~local_rect(box)).astype(np.uint8)
+        d_own = cv2.distanceTransform(own, cv2.DIST_L2, 3)
+        for ob in others:
+            d_o = cv2.distanceTransform((~local_rect(clamp_box(ob, W, H))).astype(np.uint8), cv2.DIST_L2, 3)
+            area &= d_own <= d_o
     if not area.any():
-        area = np.zeros((H, W), bool)
-        area[box[1]:box[1] + box[3], box[0]:box[0] + box[2]] = True
-
-    # Erase first (uses the original pixels).
-    erase_region(img, gray, reg, bubble)
+        area = local_rect(box)
 
     # Colours.
     color = hex2rgb(reg.get("color", "#000000"))
@@ -357,7 +401,7 @@ def render_region(img, gray, reg, debug=False):
     res = fit_text(text, font_path, area, max_size, min_size, spacing, stroke, reg.get("size"))
     if res is None:
         # Last resort: relax to the full bubble / expanded box and smaller sizes.
-        loose = area | (bubble[0] if bubble is not None else area)
+        loose = area | (bubble[0][sl] if (bubble is not None and not others) else area)
         loose = cv2.dilate(loose.astype(np.uint8), np.ones((5, 5), np.uint8), iterations=2).astype(bool)
         res = fit_text(text, font_path, loose, max(min_size, 8), 7, 1.0, stroke)
         if res is None:
@@ -370,7 +414,7 @@ def render_region(img, gray, reg, debug=False):
     asc, desc = font.getmetrics()
 
     angle = float(reg.get("angle", 0) or 0)
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    layer = Image.new("RGBA", (ww, wh), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
     for i, line in enumerate(lines):
         L, R = spans[i]
@@ -386,7 +430,7 @@ def render_region(img, gray, reg, debug=False):
     if angle:
         cx, cy, _ = area_center(area)
         layer = layer.rotate(angle, resample=Image.BICUBIC, center=(cx, cy))
-    base_img = Image.fromarray(img).convert("RGBA")
+    base_img = Image.fromarray(img[sl]).convert("RGBA")
     base_img.alpha_composite(layer)
     if debug:
         dd = ImageDraw.Draw(base_img)
@@ -396,8 +440,8 @@ def render_region(img, gray, reg, debug=False):
             if len(pts) > 1:
                 dd.line(pts + [pts[0]], fill=(255, 0, 255, 255), width=1)
         x, y, w, h = box
-        dd.rectangle([x, y, x + w, y + h], outline=(0, 200, 255, 255), width=1)
-    img[:] = np.array(base_img.convert("RGB"))
+        dd.rectangle([x - wx, y - wy, x - wx + w, y - wy + h], outline=(0, 200, 255, 255), width=1)
+    img[sl] = np.array(base_img.convert("RGB"))
     reg["_used_size"] = s
     return True
 
@@ -405,18 +449,31 @@ def render_region(img, gray, reg, debug=False):
 def render_page(page, debug=False):
     img = load_rgb(page["image"])
     gray0 = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    H, W = gray0.shape
     ok = 0
     regions = [r for r in page.get("regions", []) if not r.get("skip") and (r.get("uz") or "").strip()]
-    # Erase/draw each region against the ORIGINAL grayscale so earlier edits
-    # don't confuse bubble detection of later ones.
+    erase_only = [r for r in page.get("regions", [])
+                  if not r.get("skip") and not (r.get("uz") or "").strip() and r.get("erase_only")]
+    # Everything is measured on the ORIGINAL grayscale. All erasing happens
+    # before any drawing, so one region's cleanup can't wipe another's new text.
+    for reg in regions + erase_only:
+        erase_region(img, gray0, reg, region_bubble(gray0, reg))
     for reg in regions:
-        if render_region(img, gray0, reg, debug):
+        others = []
+        b = reg["_bubble"]
+        if b is not None:
+            for o in regions:
+                if o is reg:
+                    continue
+                ox, oy, ow, oh = clamp_box(o["bbox"], W, H)
+                same = o["_bubble"] is not None and box_iou(o["_bubble"][1], b[1]) > 0.8
+                inside = b[0][min(H - 1, oy + oh // 2), min(W - 1, ox + ow // 2)]
+                if same or inside:
+                    others.append(o["bbox"])
+        if render_region(img, gray0, reg, debug, others):
             ok += 1
-    # Regions marked erase-only (uz empty but erase requested).
     for reg in page.get("regions", []):
-        if not reg.get("skip") and not (reg.get("uz") or "").strip() and reg.get("erase_only"):
-            box = clamp_box(reg["bbox"], img.shape[1], img.shape[0])
-            erase_region(img, gray0, reg, find_bubble(gray0, box))
+        reg.pop("_bubble", None)
     save_rgb(img, page["output"])
     sizes = ", ".join(f"#{r.get('id')}:{r.get('_used_size')}px" for r in regions if r.get("_used_size"))
     print(f"{Path(page['image']).name} -> {page['output']}  ({ok}/{len(regions)} regions)  {sizes}")
